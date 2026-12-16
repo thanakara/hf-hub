@@ -281,6 +281,66 @@ async fn test_upload_files_preserves_mtime() {
 }
 
 #[tokio::test]
+async fn test_sync_download_keeps_remote_mtime() {
+    let Some(client) = api() else { return };
+    if !write_enabled() {
+        return;
+    }
+
+    let suffix = unique_suffix();
+    let (namespace, name) = create_test_bucket(&client, &suffix).await;
+    let bucket = client.bucket(&namespace, &name);
+
+    let remote_mtime = UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
+    let upload_dir = tempfile::tempdir().unwrap();
+    create_local_files(upload_dir.path(), &[("sub/file.txt", b"mtime check")]);
+    let upload_path = upload_dir.path().join("sub/file.txt");
+    std::fs::File::options()
+        .write(true)
+        .open(&upload_path)
+        .unwrap()
+        .set_modified(remote_mtime)
+        .unwrap();
+
+    bucket
+        .upload_files()
+        .files(vec![BucketUpload::new(upload_path, "sub/file.txt")])
+        .send()
+        .await
+        .unwrap();
+    wait_for_bucket_file(&bucket, "sub/file.txt").await;
+
+    let download_dir = tempfile::tempdir().unwrap();
+    bucket
+        .sync()
+        .local_path(download_dir.path().to_path_buf())
+        .direction(BucketSyncDirection::Download)
+        .send()
+        .await
+        .unwrap();
+    let local_mtime = std::fs::metadata(download_dir.path().join("sub/file.txt"))
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    let plan = bucket
+        .sync()
+        .local_path(download_dir.path().to_path_buf())
+        .direction(BucketSyncDirection::Upload)
+        .verbose(true)
+        .send()
+        .await
+        .unwrap();
+
+    delete_test_bucket(&client, &namespace, &name).await;
+
+    assert_eq!(local_mtime, remote_mtime);
+    assert_eq!(plan.uploads(), 0);
+    assert_eq!(plan.skips(), 1);
+    assert_eq!(plan.operations[0].reason, "identical");
+}
+
+#[tokio::test]
 async fn test_sync_upload_with_delete() {
     let Some(client) = api() else { return };
     if !write_enabled() {

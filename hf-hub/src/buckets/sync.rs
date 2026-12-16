@@ -15,9 +15,11 @@
 //!   [`HFBucket::sync`] to keep explicit skip entries in the plan.
 //! - By default, file comparisons consider both size and modification time, with a small timestamp tolerance to avoid
 //!   unnecessary transfers.
+//! - Downloaded files keep the remote modification time, so syncing them back does not upload them again.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
 use bon::bon;
 use futures::StreamExt;
@@ -306,6 +308,17 @@ fn parse_iso_mtime(s: &str) -> f64 {
     };
 
     parse().unwrap_or(0.0)
+}
+
+fn set_local_mtime(path: &Path, remote_mtime: &str) -> std::io::Result<()> {
+    let mtime_ms = parse_iso_mtime(remote_mtime);
+    if mtime_ms <= 0.0 {
+        return Ok(());
+    }
+    std::fs::File::options()
+        .write(true)
+        .open(path)?
+        .set_modified(UNIX_EPOCH + Duration::from_millis(mtime_ms as u64))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -645,6 +658,7 @@ impl HFBucket {
 
     async fn execute_download_plan(&self, plan: &BucketSyncPlan, params: &BucketSyncParams) -> HFResult<()> {
         let mut xet_batch_files = Vec::new();
+        let mut download_mtimes = Vec::new();
         let mut total_bytes: u64 = 0;
 
         for op in plan.operations.iter().filter(|op| op.action == BucketSyncAction::Download) {
@@ -660,12 +674,17 @@ impl HFBucket {
             }
 
             match entry {
-                BucketTreeEntry::File { xet_hash, size, .. } => {
+                BucketTreeEntry::File {
+                    xet_hash, size, mtime, ..
+                } => {
                     let remote_path = match &params.prefix {
                         Some(prefix) => format!("{prefix}/{}", op.path),
                         None => op.path.clone(),
                     };
                     total_bytes += size;
+                    if let Some(mtime) = mtime {
+                        download_mtimes.push((local_path.clone(), mtime));
+                    }
                     xet_batch_files.push(crate::xet::XetBatchFile {
                         hash: xet_hash.clone(),
                         file_size: *size,
@@ -685,6 +704,9 @@ impl HFBucket {
                 total_bytes,
             });
             self.xet_download_batch(&xet_batch_files, &params.progress).await?;
+            for (local_path, remote_mtime) in &download_mtimes {
+                set_local_mtime(local_path, remote_mtime)?;
+            }
             params.progress.emit(DownloadEvent::Complete);
         }
 
@@ -1000,6 +1022,18 @@ mod tests {
         assert_eq!(parse_iso_mtime(""), 0.0);
         assert_eq!(parse_iso_mtime("not a date"), 0.0);
         assert_eq!(parse_iso_mtime("short"), 0.0);
+    }
+
+    #[test]
+    fn test_set_local_mtime() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mtime_ms = || file_mtime_ms(&std::fs::metadata(file.path()).unwrap());
+
+        set_local_mtime(file.path(), "2023-11-14T22:13:20.123Z").unwrap();
+        assert_eq!(mtime_ms(), Some(1_700_000_000_123));
+
+        set_local_mtime(file.path(), "not a date").unwrap();
+        assert_eq!(mtime_ms(), Some(1_700_000_000_123));
     }
 
     #[test]
